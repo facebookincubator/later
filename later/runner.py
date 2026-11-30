@@ -37,6 +37,7 @@ from collections import deque
 from contextlib import contextmanager
 from os import getpid
 from typing import Awaitable, Iterator, TypeVar
+from weakref import ref as _loop_ref
 
 __all__: list[str] = ["run_nested"]
 
@@ -124,17 +125,69 @@ def cancel_all_tasks(
             )
 
 
-class _ThreadLocalPool(threading.local):
-    stack: deque[AbstractEventLoop]
-    dirty_loop: AbstractEventLoop | None = None
+_closing_threads: set[int] = set()
+
+
+class _ParkedLoops(deque[AbstractEventLoop]):
+    """A thread's parked loops. Close their resources when the thread exits,
+    rather than leaving their reference cycles to cyclic GC."""
 
     def __init__(self) -> None:
-        self.stack = deque()
+        super().__init__()
+        self.pid: int = getpid()
+
+    def __del__(self) -> None:
+        # Other threads' locals disappear in the child before our at-fork hook
+        # updates PID. Use getpid() so closing inherited loops cannot unregister
+        # the parent's I/O. An empty stack need not read any shutdown globals.
+        if not self or self.pid != getpid():
+            return
+        ident = threading.get_ident()
+        marked_here = ident not in _closing_threads
+        _closing_threads.add(ident)
+        loop = None
+        try:
+            while self:
+                loop = self.pop()
+                if _pooled_loops.pop(id(loop), None) is None:
+                    continue
+                # Thread-state teardown must not drive task/asyncgen cleanup: on
+                # 3.12 asyncio can recreate an already-cleared thread-state dict.
+                # close() releases the loop's FDs and requests executor shutdown.
+                try:
+                    loop.close()
+                except Exception:
+                    # One close failure must not strand the remaining loops.
+                    pass
+        finally:
+            # Dropping the last loop reference can finalize its handler/factory.
+            del loop
+            if marked_here:
+                _closing_threads.discard(ident)
+
+
+class _ThreadLocalPool(threading.local):
+    stack: _ParkedLoops
+    _dirty_loop: weakref.ReferenceType[AbstractEventLoop] | None = None
+
+    def __init__(self) -> None:
+        self.stack = _ParkedLoops()
         self.dirty_loop = None
+
+    @property
+    def dirty_loop(self) -> AbstractEventLoop | None:
+        ref = self._dirty_loop
+        return None if ref is None else ref()
+
+    @dirty_loop.setter
+    def dirty_loop(self, loop: AbstractEventLoop | None) -> None:
+        # The stack owns parked loops. A second strong TLS reference would
+        # release loop-owned finalizers after the stack's close guard is gone.
+        self._dirty_loop = None if loop is None else _loop_ref(loop)
 
     def atFork(self) -> None:  # pragma: no cover
         # Fork, all kids out of the pool
-        self.stack.clear()
+        self.stack = _ParkedLoops()
         self.dirty_loop = None
         global PID
         PID = getpid()
@@ -178,9 +231,10 @@ class _ThreadLocalPool(threading.local):
         # they leave dirty before burying them beneath this one.
         _track_loop(loop)
         _pooled_loops[id(loop)] = loop
+        dirty_ref = _loop_ref(loop)
         self._cleanup_dirty_loop()
         self.stack.append(loop)
-        self.dirty_loop = loop
+        self._dirty_loop = dirty_ref
         # A return racing with the shutdown drain may publish after it finishes.
         # Either this pop or the drain's popitem claims responsibility for closing.
         if _pool_shutdown:
@@ -261,6 +315,7 @@ if hasattr(os, "register_at_fork"):
         _fork_captures = {id(capture): capture for capture in _fork_state.stack}
         _live_loops.clear()
         _pooled_loops.clear()
+        _closing_threads.clear()
         _pool_shutdown = False
         _thread_local_pool.atFork()
 
@@ -392,8 +447,13 @@ def pause_existing_loop() -> Iterator[None]:
 def run_nested(awaitable: Awaitable[T]) -> T:
     """
     This will execute an awaitable using either the current loop if its not running/closed or a loop
-    from a "freelist" of eventloops.  This idea came from IG's wait_for
+    from a "freelist" of eventloops.  This idea came from IG's wait_for.
+    Raises RuntimeError when re-entered while a thread's parked loops are closing.
     """
+    # close() can drop queued callbacks and run their finalizers. Re-entering
+    # asyncio here would resurrect state while its thread is being torn down.
+    if _closing_threads and threading.get_ident() in _closing_threads:
+        raise RuntimeError("Cannot run_nested while closing a thread's parked loops")
     # Track what the pid was when we started
     pid: int = PID
     rloop: AbstractEventLoop | None = get_running_loop()

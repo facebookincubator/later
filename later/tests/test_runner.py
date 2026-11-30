@@ -30,6 +30,7 @@ from unittest.mock import DEFAULT, patch
 from later.runner import (
     _close_pooled_loops,
     _get_event_loop,
+    _ParkedLoops,
     _thread_local_pool,
     _ThreadLocalPool,
     new_event_loop,
@@ -136,6 +137,44 @@ class TestPoolShutdown(TestCase):
 
         self.run_in_forked_process(check_child)
 
+    def test_reentrant_return_during_dirty_ref_allocation(self) -> None:
+        inner = asyncio.new_event_loop()
+        outer = asyncio.new_event_loop()
+        task = inner.create_task(asyncio.sleep(999))
+        pool = self.pool
+        finalized: list[bool] = []
+
+        class Finalizer:
+            def __del__(self) -> None:
+                pool.return_loop(inner)
+                finalized.append(True)
+
+        def collect_on_outer_ref(loop: asyncio.AbstractEventLoop) -> object:
+            if loop is outer:
+                gc.collect()
+            return DEFAULT
+
+        gc_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            cycle: list[object] = [Finalizer()]
+            cycle.append(cycle)
+            del cycle
+            with patch(
+                "later.runner._loop_ref",
+                side_effect=collect_on_outer_ref,
+                wraps=weakref.ref,
+            ):
+                pool.return_loop(outer)
+            self.assertEqual([True], finalized)
+            self.assertTrue(task.cancelled())
+            self.assertEqual([inner, outer], list(pool.stack))
+            self.assertIs(pool.dirty_loop, outer)
+        finally:
+            _close_pooled_loops()
+            if gc_enabled:
+                gc.enable()
+
     def test_reentrant_return_parks(self) -> None:
         def check_child() -> None:
             inner = asyncio.new_event_loop()
@@ -219,6 +258,7 @@ class TestPoolShutdown(TestCase):
     def test_finalizer_awaiting_executor_work_completes(self) -> None:
         def check_child() -> None:
             asyncio.set_event_loop(None)
+            threads_before = set(threading.enumerate())
             finalized: list[asyncio.AbstractEventLoop] = []
             errors: list[Exception] = []
 
@@ -247,7 +287,12 @@ class TestPoolShutdown(TestCase):
                 self.assertEqual(errors, [])
                 self.assertEqual(len(finalized), 1)
                 self.assertIsNot(finalized[0], real)
+                workers = set(threading.enumerate()) - threads_before
                 _close_pooled_loops()
+                # The drain stops the executor, and its worker closes its own
+                # loop if it claims it first.
+                for thread in workers:
+                    thread.join(timeout=10)
                 self.assertTrue(finalized[0].is_closed())
                 self.assertFalse(real.is_closed())
             finally:
@@ -414,6 +459,7 @@ class TestPoolShutdown(TestCase):
                 def check_child(with_executor: bool = use_executor) -> None:
                     asyncio.set_event_loop(None)
                     gc.disable()
+                    threads_before = set(threading.enumerate())
                     seen: list[asyncio.AbstractEventLoop] = []
                     errors: list[Exception] = []
 
@@ -441,7 +487,11 @@ class TestPoolShutdown(TestCase):
                     self.assertEqual(errors, [])
                     self.assertEqual(len(seen), 1)
                     self.assertIs(run_nested(get_loop()), parked_loop)
+                    workers = set(threading.enumerate()) - threads_before
                     _close_pooled_loops()
+                    # An executor worker closes its own loop if it claims it first.
+                    for thread in workers:
+                        thread.join(timeout=10)
                     self.assertTrue(parked_loop.is_closed())
                     self.assertTrue(seen[0].is_closed())
 
@@ -532,15 +582,293 @@ class TestPoolShutdown(TestCase):
             barrier.wait()
             return loop
 
+        # Drain while the workers are alive: one that exits closes its own loops.
         with ThreadPoolExecutor(worker_count) as executor:
             loops = list(executor.map(lambda _: park_loop(), range(worker_count)))
 
-        self.assertEqual(worker_count, len(set(loops)))
-        self.assertTrue(all(not loop.is_closed() for loop in loops))
+            self.assertEqual(worker_count, len(set(loops)))
+            self.assertTrue(all(not loop.is_closed() for loop in loops))
 
-        _close_pooled_loops()
+            _close_pooled_loops()
 
+            self.assertTrue(all(loop.is_closed() for loop in loops))
+
+    def run_in_thread(self, target: Callable[[], None]) -> None:
+        errors: list[Exception] = []
+
+        def run() -> None:
+            try:
+                target()
+            except Exception as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        if errors:
+            raise errors[0]
+
+    def test_thread_exit_closes_parked_loops(self) -> None:
+        # Parked loops sit in reference cycles. Unless the thread closes them as
+        # it exits, they keep their file descriptors until cyclic GC, which can
+        # finalize their self-pipe sockets before BaseEventLoop.__del__ runs.
+        loops: list[asyncio.AbstractEventLoop] = []
+
+        async def get_loop() -> asyncio.AbstractEventLoop:
+            return asyncio.get_running_loop()
+
+        async def nested() -> None:
+            loops.append(asyncio.get_running_loop())
+            loops.append(run_nested(get_loop()))
+
+        gc_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            self.run_in_thread(lambda: run_nested(nested()))
+            self.assertEqual(2, len(set(loops)))
+            self.assertTrue(all(loop.is_closed() for loop in loops))
+            self.assertEqual(0, len(self.registry))
+        finally:
+            if gc_enabled:
+                gc.enable()
+
+    def test_thread_exit_shuts_down_default_executor(self) -> None:
+        def check_child() -> None:
+            gc.disable()
+            loops: list[asyncio.AbstractEventLoop] = []
+            workers: list[threading.Thread] = []
+
+            async def use_executor() -> None:
+                loop = asyncio.get_running_loop()
+                loops.append(loop)
+                workers.append(
+                    await loop.run_in_executor(None, threading.current_thread)
+                )
+
+            try:
+                self.run_in_thread(lambda: run_nested(use_executor()))
+                self.assertEqual(1, len(workers))
+                # close() requests shutdown without waiting for the worker.
+                workers[0].join(timeout=10)
+                self.assertFalse(workers[0].is_alive())
+                self.assertTrue(loops[0].is_closed())
+                self.assertEqual(0, len(self.registry))
+            finally:
+                for loop in loops:
+                    loop.close()
+                for worker in workers:
+                    worker.join(timeout=10)
+
+        self.run_in_forked_process(check_child, timeout=30)
+
+    def test_thread_exit_does_not_run_task_cleanup(self) -> None:
+        def check_child() -> None:
+            tasks: list[asyncio.Task[None]] = []
+            stacks: list[weakref.ReferenceType[_ParkedLoops]] = []
+            cancelled: list[threading.Thread] = []
+            messages: list[str] = []
+            threads_before = set(threading.enumerate())
+
+            async def noop() -> None:
+                pass
+
+            async def pending() -> None:
+                try:
+                    await asyncio.sleep(999)
+                except asyncio.CancelledError:
+                    cancelled.append(threading.current_thread())
+                    run_nested(noop())
+                    raise
+
+            async def start() -> None:
+                loop = asyncio.get_running_loop()
+                loop.set_exception_handler(
+                    lambda loop, context: messages.append(context["message"])
+                )
+                tasks.append(asyncio.create_task(pending()))
+                await asyncio.sleep(0)
+
+            def target() -> None:
+                run_nested(start())
+                stacks.append(weakref.ref(self.pool.stack))
+
+            try:
+                self.run_in_thread(target)
+                self.assertTrue(tasks[0].get_loop().is_closed())
+                self.assertFalse(tasks[0].done())
+                self.assertEqual([], cancelled)
+                self.assertIsNone(stacks[0]())
+                self.assertEqual(threads_before, set(threading.enumerate()))
+            finally:
+                while tasks:
+                    if (coro := tasks.pop().get_coro()) is not None:
+                        coro.close()
+                gc.collect()
+            # Pending tasks retain the pre-existing warning, not cancellation.
+            self.assertEqual(["Task was destroyed but it is pending!"], messages)
+
+        self.run_in_forked_process(check_child)
+
+    def test_thread_exit_discards_queued_callbacks(self) -> None:
+        called: list[bool] = []
+        released: list[bool] = []
+        loops: list[asyncio.AbstractEventLoop] = []
+
+        class Callback:
+            def __call__(self) -> None:
+                called.append(True)
+
+            def __del__(self) -> None:
+                released.append(True)
+
+        async def get_loop() -> asyncio.AbstractEventLoop:
+            return asyncio.get_running_loop()
+
+        def target() -> None:
+            loop = run_nested(get_loop())
+            loops.append(loop)
+            loop.call_soon(Callback())
+            loop.call_later(999, Callback())
+
+        self.run_in_thread(target)
+        self.assertEqual([], called)
+        self.assertEqual([True, True], released)
+        self.assertTrue(loops[0].is_closed())
+
+    def test_thread_exit_rejects_finalizer_reentry(self) -> None:
+        errors: list[str] = []
+        loops: list[asyncio.AbstractEventLoop] = []
+        stacks: list[weakref.ReferenceType[_ParkedLoops]] = []
+
+        async def get_loop() -> asyncio.AbstractEventLoop:
+            return asyncio.get_running_loop()
+
+        class Callback:
+            def __init__(self, stack: _ParkedLoops) -> None:
+                self.stack = stack
+
+            def __call__(self) -> None:
+                errors.append("queued callback ran")
+
+            def __del__(self) -> None:
+                # A nested stack close must leave the outer guard in place.
+                del self.stack
+                coro = get_loop()
+                try:
+                    run_nested(coro)
+                except RuntimeError as error:
+                    errors.append(str(error))
+                finally:
+                    coro.close()
+
+        def target() -> None:
+            loop = run_nested(get_loop())
+            inner_loop = asyncio.new_event_loop()
+            loops.extend([loop, inner_loop])
+            self.registry[id(inner_loop)] = inner_loop
+            inner = _ParkedLoops()
+            inner.append(inner_loop)
+            stacks.extend([weakref.ref(self.pool.stack), weakref.ref(inner)])
+            loop.call_soon(Callback(inner))
+
+        self.run_in_thread(target)
+        self.assertEqual(
+            ["Cannot run_nested while closing a thread's parked loops"], errors
+        )
         self.assertTrue(all(loop.is_closed() for loop in loops))
+        self.assertTrue(all(ref() is None for ref in stacks))
+        self.assertEqual(0, len(self.registry))
+        # Returning from the outer close removes the guard.
+        self.assertFalse(run_nested(get_loop()).is_closed())
+
+    def test_thread_exit_rejects_handler_finalizer_reentry(self) -> None:
+        def check_child() -> None:
+            gc.disable()
+            errors: list[str] = []
+            stacks: list[weakref.ReferenceType[_ParkedLoops]] = []
+
+            async def noop() -> None:
+                pass
+
+            class Handler:
+                def __call__(
+                    self, loop: asyncio.AbstractEventLoop, context: dict[str, object]
+                ) -> None:
+                    errors.append("exception handler ran")
+
+                def __del__(self) -> None:
+                    coro = noop()
+                    try:
+                        run_nested(coro)
+                        stacks.append(weakref.ref(self_pool.stack))
+                    except RuntimeError as error:
+                        errors.append(str(error))
+                    finally:
+                        coro.close()
+
+            self_pool = self.pool
+
+            async def install() -> None:
+                asyncio.get_running_loop().set_exception_handler(Handler())
+
+            def target() -> None:
+                run_nested(install())
+                stacks.append(weakref.ref(self_pool.stack))
+
+            # Do not retain the loop: its handler must be released by teardown,
+            # not later on the main thread or during cyclic GC.
+            self.run_in_thread(target)
+            self.assertEqual(
+                ["Cannot run_nested while closing a thread's parked loops"], errors
+            )
+            self.assertEqual(1, len(stacks))
+            self.assertIsNone(stacks[0]())
+            self.assertEqual(0, len(self.registry))
+
+        self.run_in_forked_process(check_child)
+
+    def test_thread_exit_continues_after_close_error(self) -> None:
+        class RaisingLoop:
+            def close(self) -> None:
+                raise RuntimeError("boom")
+
+        loop = asyncio.new_event_loop()
+        bad = cast(asyncio.AbstractEventLoop, RaisingLoop())
+        self.registry[id(loop)] = loop
+        self.registry[id(bad)] = bad
+        stack = _ParkedLoops()
+        stack.extend([loop, bad])
+        del stack
+        self.assertTrue(loop.is_closed())
+        self.assertEqual(0, len(self.registry))
+
+    def test_forked_child_leaves_inherited_parked_loops_open(self) -> None:
+        # The loops parked by the parent's other threads still serve the parent.
+        loop = asyncio.new_event_loop()
+        self.registry[id(loop)] = loop
+        stack = _ParkedLoops()
+        stack.append(loop)
+        stack.pid += 1
+        del stack
+        self.assertFalse(loop.is_closed())
+        self.assertIs(self.registry[id(loop)], loop)
+        loop.close()
+
+    def test_thread_exit_skips_claimed_loops(self) -> None:
+        # A loop whose registry entry another owner claimed is left to it.
+        parked: list[asyncio.AbstractEventLoop] = []
+
+        async def get_loop() -> asyncio.AbstractEventLoop:
+            return asyncio.get_running_loop()
+
+        def target() -> None:
+            parked.append(run_nested(get_loop()))
+            self.registry.pop(id(parked[0]))
+
+        self.run_in_thread(target)
+        self.assertFalse(parked[0].is_closed())
+        parked[0].close()
 
     def test_close_pooled_loops_skips_loop_being_cleaned(self) -> None:
         dirty_loop = asyncio.new_event_loop()
@@ -644,17 +972,17 @@ class TestPoolShutdown(TestCase):
         async def get_loop() -> asyncio.AbstractEventLoop:
             return asyncio.get_running_loop()
 
-        with ThreadPoolExecutor(1) as executor:
-            loop = executor.submit(run_nested, get_loop()).result(timeout=10)
-
         def check_child() -> None:
             self.assertEqual(len(self.registry), 0)
             _close_pooled_loops()
             self.assertFalse(loop.is_closed())
 
-        self.run_in_forked_process(check_child)
-        self.assertIn(id(loop), self.registry)
-        self.assertFalse(loop.is_closed())
+        # Fork while the worker is alive: one that exits closes its own loops.
+        with ThreadPoolExecutor(1) as executor:
+            loop = executor.submit(run_nested, get_loop()).result(timeout=10)
+            self.run_in_forked_process(check_child)
+            self.assertIn(id(loop), self.registry)
+            self.assertFalse(loop.is_closed())
 
     def test_fork_starts_fresh_pool_after_shutdown(self) -> None:
         _close_pooled_loops()
