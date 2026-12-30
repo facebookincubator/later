@@ -232,6 +232,50 @@ class WatcherTests(TestCase):
         with suppress(asyncio.CancelledError):
             await task
 
+    async def test_unwatch_after_watch_waits_for_the_watcher(self) -> None:
+        # watch() signals with set_nowait(); once the watcher has handled that,
+        # unwatch() must still wait for the watcher to drop the task, or the
+        # task unwatch(fixer=...) cancels reaches the watcher as a failure.
+        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+        watcher: later.Watcher = later.Watcher(cancel_timeout=1)
+
+        def fixer(orig_task: asyncio.Task) -> asyncio.Task:
+            return loop.create_task(asyncio.sleep(10))
+
+        async def work() -> None:
+            watcher.watch(loop.create_task(asyncio.sleep(10)), fixer)
+            for _ in range(10):  # the watcher handles the watch() signal
+                await asyncio.sleep(0)
+            async with later.timeout(1):
+                self.assertTrue(await watcher.unwatch(fixer=fixer))
+            watcher.cancel()
+
+        async with watcher:
+            watcher.watch(loop.create_task(work()))
+
+    async def test_unwatch_after_cancel_returns(self) -> None:
+        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+        watcher: later.Watcher = later.Watcher(cancel_timeout=1)
+        task: asyncio.Task = loop.create_task(asyncio.sleep(10))
+
+        async def work() -> bool:
+            for _ in range(10):  # the watcher handles the watch() signal
+                await asyncio.sleep(0)
+            watcher.cancel()
+            # The watcher stops without waiting again for changes.
+            return await watcher.unwatch(task)
+
+        # Not watched, so the watcher does not cancel it on exit.
+        worker: asyncio.Task = loop.create_task(work())
+        async with watcher:
+            watcher.watch(task)
+        async with later.timeout(1):
+            self.assertTrue(await worker)
+
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
     async def test_create_task(self) -> None:
         async with later.Watcher() as w:
             w.create_task(asyncio.sleep(0.1))

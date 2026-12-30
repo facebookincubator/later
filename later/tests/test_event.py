@@ -45,3 +45,29 @@ class Test_BiDirectionalEvent(TestCase):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+
+    async def test_set_waits_after_set_nowait(self) -> None:
+        # The waiter acknowledges a set_nowait() when it waits again; that
+        # acknowledgment must not end the next set() early.
+        event: BiDirectionalEvent = BiDirectionalEvent()
+        processed = 0
+
+        async def waiter() -> None:
+            nonlocal processed
+            while True:
+                await event.wait()
+                processed += 1
+
+        task = asyncio.get_running_loop().create_task(waiter())
+        await asyncio.sleep(0)
+        event.set_nowait()
+        for _ in range(10):  # the waiter handles it and waits again
+            await asyncio.sleep(0)
+        self.assertEqual(processed, 1)
+        await asyncio.wait_for(event.set(), timeout=1)
+        self.assertEqual(processed, 2)
+        await asyncio.wait_for(event.set(), timeout=1)
+        self.assertEqual(processed, 3)
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task

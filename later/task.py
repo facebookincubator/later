@@ -495,6 +495,9 @@ class Watcher:
                         await self._fix_task(task)
         finally:
             self.running = False
+            # An unwatch() waiting for the loop to acknowledge its change is
+            # released: the loop will not call wait() again.
+            self._tasks_changed._cevent.set()
             self._run_preexit_callbacks()
             await self._event_task_cleanup(cancel_task, changed_task)
             await self._handle_cancel()

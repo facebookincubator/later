@@ -94,6 +94,9 @@ class BiDirectionalEvent:
         """
         if not self._first_wait.is_set():
             await self._first_wait.wait()
+        # An acknowledgment left over from set_nowait() or a cancelled set() is
+        # not for this signal.
+        self._cevent.clear()
         self._sevent.set()
         await self._cevent.wait()
         self._cevent.clear()
