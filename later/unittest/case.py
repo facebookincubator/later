@@ -152,8 +152,11 @@ class TestCase(AsyncioTestCase):
         start_tasks = all_tasks(loop)
         # Setup a patch for the asyncio logger
         real_logger = asyncio.log.logger.error
+        expecting_failure = getattr(testMethod, "__unittest_expecting_failure__", False)
         with mock.patch.object(
-            asyncio.log.logger, "error", side_effect=real_logger
+            asyncio.log.logger,
+            "error",
+            side_effect=None if expecting_failure else real_logger,
         ) as error:
             # pyre-fixme[16]: `AsyncioTestCase` has no attribute `_callTestMethod`.
             super()._callTestMethod(testMethod)
